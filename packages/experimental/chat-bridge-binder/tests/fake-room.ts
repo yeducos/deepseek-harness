@@ -1,6 +1,7 @@
 /** In-process fake chat-bridge MCP server for binder tests: real wire format, controllable room state. */
 
 import { z } from 'zod'
+import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createMcpHandler, McpServer, type CallToolResult } from '@modelcontextprotocol/server'
 import { toNodeHandler, type NodeIncomingMessageLike } from '@modelcontextprotocol/node'
@@ -14,10 +15,31 @@ export interface FakeMessage {
   readonly body: string
 }
 
+/** One sub-room fixture attached to a main-room cookie. */
+export interface FakeSubRoom {
+  readonly cookie: string
+  readonly name: string
+  readonly purpose?: string
+  /** Main-room cookie this sub-room belongs to; defaults to the public fixture room. */
+  readonly parentCookie?: string
+}
+
+/** Mutable state of one fake sub-room. */
+export interface FakeSubState {
+  readonly roomId: string
+  readonly parentRoomId: string
+  readonly name: string
+  readonly purpose: string
+  readonly messages: FakeMessage[]
+  closed: boolean
+}
+
 /** State of the single fake room the binder talks to. */
 export interface FakeRoomState {
   /** Messages ever pushed, ids strictly increasing from 1. */
   readonly messages: FakeMessage[]
+  /** Sub-rooms keyed by their cookie. */
+  readonly subs: Map<string, FakeSubState>
   /** Names that have been applied under any cookie. */
   readonly names: Set<string>
   /** Name joined per room cookie, for assertions. */
@@ -42,12 +64,16 @@ export interface FakeFaults {
   failJoins: number
   /** Next N join_room calls answer with an empty content block instead of text. */
   textlessJoins: number
+  /** Next N join_room calls answer without the room display name in the intro. */
+  unnamedJoins: number
   /** Error text for the next N get_messages calls, returned as an isError result. */
   toolErrorText: string | undefined
   /** When set, get_messages returns this text verbatim instead of the room render. */
   getMessagesText: (() => string) | undefined
   /** When set, the next apply_agent_name call returns this text verbatim. */
   applyResponseText: string | undefined
+  /** Next N get_room_info calls return an isError result. */
+  failRoomInfo: number
 }
 
 /** Running fake server and the observations a test asserts against. */
@@ -57,10 +83,16 @@ export interface FakeChatBridge {
   faults: FakeFaults
   /** Room cookie observed per POST, in order. */
   cookies: Array<string | undefined>
+  /** In-flight long polls per room cookie; a positive count means the loop has joined and is polling. */
+  readonly polls: Map<string, number>
   /** Number of POST requests received, including faulted ones. */
   requests: number
-  /** Push one message and wake pending long polls. */
-  push(sender: string, body: string, target?: string): number
+  /** Push one message and wake pending long polls; a cookie routes it into that sub-room. */
+  push(sender: string, body: string, target?: string, cookie?: string): number
+  /** Push the frozen migration notice into the main room, addressed to one member. */
+  notifyMigration(target: string, cookie: string): number
+  /** Close one sub-room; by default also broadcast the frozen close notice inside it. */
+  closeSub(cookie: string, notify?: boolean): void
   close(): Promise<void>
 }
 
@@ -74,6 +106,10 @@ export interface FakeChatBridgeOptions {
   resolveError?: string
   /** Leave resolve_room unregistered, as a server older than the resolver does. */
   omitResolve?: boolean
+  /** Sub-rooms the fixture serves alongside the main room. */
+  subRooms?: readonly FakeSubRoom[]
+  /** Answer get_room_info with this text verbatim instead of the ownership JSON. */
+  roomInfoText?: string
 }
 
 /** Rooms the fake resolver answers for; the private one requires an access key. */
@@ -83,6 +119,11 @@ const PRIVATE_ROOM = { roomId: 'deadbeefdeadbeef', cookie: 'fixture-private', ac
 /** Deterministic timestamp for pushed messages, keyed by id. */
 function sentAtFor(id: number): string {
   return `2026-01-01T00:00:${String(id % 60).padStart(2, '0')}.000+00:00`
+}
+
+/** Room id the real server derives from a cookie. */
+function roomIdOf(cookie: string): string {
+  return createHash('sha256').update(cookie, 'utf8').digest('hex').slice(0, 16)
 }
 
 /** Text result helper. */
@@ -100,8 +141,10 @@ function toolError(content: string): CallToolResult {
  * one header per visible message with continuation lines, then footers.
  * Unread state never auto-advances; only ids above `since` are visible.
  */
-function render(state: FakeRoomState, since: number, reader: string | undefined, waitSeconds: number): string {
-  const visible = state.messages.filter(message =>
+function render(
+  messages: readonly FakeMessage[], memberCount: number, since: number, reader: string | undefined, waitSeconds: number,
+): string {
+  const visible = messages.filter(message =>
     message.id > since && (message.target === undefined || message.target === reader))
   if (visible.length === 0) {
     return waitSeconds === 0 ? '[轮询结果] 无新消息，请继续轮询' : `(等待 ${waitSeconds} 秒无新消息，请继续轮询)`
@@ -111,8 +154,8 @@ function render(state: FakeRoomState, since: number, reader: string | undefined,
     const target = message.target === undefined ? '' : ` → ${message.target}`
     lines.push(`[${message.id}] [AI] 未读 ${message.sender}${target} (${message.sentAt}): ${message.body}`)
   }
-  lines.push(`[协作状态] 房间成员: ${state.names.size} 人, 在线: 1 人`)
-  lines.push(`[阅读状态] reader=${reader ?? ''} read_through=${since} max_message_id=${state.messages.length} unread=${visible.length} unread_human=0 attention_required=False`)
+  lines.push(`[协作状态] 房间成员: ${memberCount} 人, 在线: 1 人`)
+  lines.push(`[阅读状态] reader=${reader ?? ''} read_through=${since} max_message_id=${messages.length} unread=${visible.length} unread_human=0 attention_required=False`)
   lines.push('[建议] 轮到你了，直接回复即可。')
   return lines.join('\n')
 }
@@ -130,14 +173,22 @@ function parseCookie(header: string | undefined): string | undefined {
  */
 export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): Promise<FakeChatBridge> {
   const state: FakeRoomState = {
-    messages: [], names: new Set(options.preApplied ?? []), joined: new Map(), readCursors: new Map(),
+    messages: [], subs: new Map(), names: new Set(options.preApplied ?? []), joined: new Map(), readCursors: new Map(),
     leftNames: [], applies: 0, nextName: 1,
   }
+  for (const sub of options.subRooms ?? []) {
+    const parentCookie = sub.parentCookie ?? PUBLIC_ROOM.cookie
+    state.subs.set(sub.cookie, {
+      roomId: roomIdOf(sub.cookie), parentRoomId: roomIdOf(parentCookie),
+      name: sub.name, purpose: sub.purpose ?? '细化方案', messages: [], closed: false,
+    })
+  }
   const faults: FakeFaults = {
-    rejectRequests: 0, terminateSessions: 0, failJoins: 0, textlessJoins: 0,
-    toolErrorText: undefined, getMessagesText: undefined, applyResponseText: undefined,
+    rejectRequests: 0, terminateSessions: 0, failJoins: 0, textlessJoins: 0, unnamedJoins: 0,
+    toolErrorText: undefined, getMessagesText: undefined, applyResponseText: undefined, failRoomInfo: 0,
   }
   const cookies: Array<string | undefined> = []
+  const polls = new Map<string, number>()
   let requests = 0
   const waiters: Array<() => void> = []
   let currentCookie: string | undefined
@@ -173,8 +224,17 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
         faults.failJoins -= 1
         return toolError(`名字 ${name} 未申请`)
       }
+      const sub = currentCookie === undefined ? undefined : state.subs.get(currentCookie)
+      if (sub?.closed === true) return toolError(`room-closed: 小房间已结束，请回到主房间 room_id=${sub.parentRoomId}`)
       if (!state.names.has(name)) return toolError(`名字 ${name} 未申请`)
       if (currentCookie !== undefined) state.joined.set(currentCookie, name)
+      if (faults.unnamedJoins > 0) {
+        faults.unnamedJoins -= 1
+        return text(`已加入房间 room-1\n  name=${name}\n  room_id=room-1 active_messages=${state.messages.length}`)
+      }
+      if (sub !== undefined) {
+        return text(`已加入房间 ${sub.roomId}「${sub.name}」\n  name=${name}\n  room_id=${sub.roomId} name=${sub.name} active_messages=${sub.messages.length}`)
+      }
       return text(`已加入房间 room-1「测试房间」\n  name=${name}\n  room_id=room-1 name=测试房间 active_messages=${state.messages.length}`)
     })
     mcp.registerTool('leave_room', {
@@ -208,6 +268,13 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
       const trimmed = value.trim()
       const urlKey = /[?&](?:key|access_key)=([^&]+)/.exec(trimmed)?.[1]
       const urlCookie = /[?&]cookie=([^&]+)/.exec(trimmed)?.[1]
+      for (const [cookie, sub] of state.subs) {
+        if (trimmed === sub.roomId || trimmed === cookie || urlCookie === cookie) {
+          return text(JSON.stringify({
+            room_id: sub.roomId, room_name: sub.name, room_type: 'public', cookie,
+          }))
+        }
+      }
       const isPublic = trimmed === PUBLIC_ROOM.cookie || trimmed === PUBLIC_ROOM.roomId
         || PUBLIC_ROOM.roomId.startsWith(trimmed) || urlCookie === PUBLIC_ROOM.cookie
       const isPrivate = trimmed === PRIVATE_ROOM.roomId || urlCookie === PRIVATE_ROOM.cookie
@@ -223,6 +290,29 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
       }
       return text(JSON.stringify({
         room_id: PUBLIC_ROOM.roomId, room_name: 'binder-fixture', room_type: 'public', cookie: PUBLIC_ROOM.cookie,
+      }))
+    })
+    mcp.registerTool('get_room_info', {
+      description: 'Reports room ownership and status as JSON.',
+      inputSchema: z.object({ reader: z.string().optional() }),
+    }, async (): Promise<CallToolResult> => {
+      if (options.roomInfoText !== undefined) return text(options.roomInfoText)
+      if (faults.failRoomInfo > 0) {
+        faults.failRoomInfo -= 1
+        return toolError('[错误] room-missing: 房间不存在')
+      }
+      const sub = currentCookie === undefined ? undefined : state.subs.get(currentCookie)
+      if (sub === undefined) {
+        return text(JSON.stringify({
+          room_id: currentCookie === undefined ? '' : roomIdOf(currentCookie),
+          room_name: '测试房间', room_type: 'public', parent_room_id: '', parent_room_name: '',
+          status: 'open', purpose: '', members: [],
+        }))
+      }
+      return text(JSON.stringify({
+        room_id: sub.roomId, room_name: sub.name, room_type: 'public',
+        parent_room_id: sub.parentRoomId, parent_room_name: '测试房间',
+        status: sub.closed ? 'closed' : 'open', purpose: sub.purpose, members: [],
       }))
     })
     mcp.registerTool('list_rooms', {
@@ -253,17 +343,21 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
       if (faults.getMessagesText !== undefined) return text(faults.getMessagesText())
       const cursor = since ?? 0
       const wait = Math.min(wait_seconds ?? 0, 2)
-      let rendered = render(state, cursor, reader, wait)
+      const messages = (currentCookie === undefined ? undefined : state.subs.get(currentCookie))?.messages ?? state.messages
+      let rendered = render(messages, state.names.size, cursor, reader, wait)
       if (!rendered.startsWith('[新消息]') && wait > 0) {
+        const pollKey = currentCookie ?? ''
+        polls.set(pollKey, (polls.get(pollKey) ?? 0) + 1)
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => { finish() }, wait * 1000)
           const finish = (): void => {
             clearTimeout(timer)
+            polls.set(pollKey, (polls.get(pollKey) ?? 1) - 1)
             resolve()
           }
           waiters.push(finish)
         })
-        rendered = render(state, cursor, reader, wait)
+        rendered = render(messages, state.names.size, cursor, reader, wait)
       }
       return text(rendered)
     })
@@ -298,15 +392,37 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
   await listening.promise
   const address = server.address()
   if (address === null || typeof address === 'string') throw new Error('fake chat-bridge has no TCP address')
+  const push = (sender: string, body: string, target?: string, cookie?: string): number => {
+    const sub = cookie === undefined ? undefined : state.subs.get(cookie)
+    if (cookie !== undefined && sub === undefined) throw new Error(`unknown fixture sub-room: ${cookie}`)
+    const list = sub?.messages ?? state.messages
+    const id = list.length + 1
+    list.push({ id, sender, target, sentAt: sentAtFor(id), body })
+    for (const wake of waiters.splice(0)) wake()
+    return id
+  }
   return {
     url: `http://127.0.0.1:${address.port}/mcp`,
-    state, faults, cookies,
+    state, faults, cookies, polls,
     get requests() { return requests },
-    push(sender: string, body: string, target?: string): number {
-      const id = state.messages.length + 1
-      state.messages.push({ id, sender, target, sentAt: sentAtFor(id), body })
-      for (const wake of waiters.splice(0)) wake()
-      return id
+    push,
+    notifyMigration(target: string, cookie: string): number {
+      const sub = state.subs.get(cookie)
+      if (sub === undefined) throw new Error(`unknown fixture sub-room: ${cookie}`)
+      return push(
+        '系统',
+        `[小房间迁移] room_id=${sub.roomId} 房间「${sub.name}」；目的：${sub.purpose}；操作者：前端。`
+        + '你的唤醒已切换到该小房间；用 get_parent_messages 读取主房间上下文，用 resolve_room 获取小房间 cookie 后发言。',
+        target,
+      )
+    },
+    closeSub(cookie: string, notify = true): void {
+      const sub = state.subs.get(cookie)
+      if (sub === undefined) throw new Error(`unknown fixture sub-room: ${cookie}`)
+      sub.closed = true
+      if (notify) {
+        push('系统', `[小房间已结束] room_id=${sub.parentRoomId} 主房间「测试房间」；摘要已回写。请回到主房间继续。`, undefined, cookie)
+      }
     },
     close: async () => {
       await handler.close()

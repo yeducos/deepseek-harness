@@ -2,8 +2,8 @@
  * Room discovery for the binding form. The `list_rooms` tool returns plain
  * text (`room_id=… name=… members=… messages=…`) and never a credential, so
  * selecting a listed room resolves it through `resolve_room`; invite links,
- * room ids, and cookies all take that same path. Leaving a room is the only
- * other membership operation here.
+ * room ids, and cookies all take that same path. This module also reads the
+ * ownership fields a sub-room switch verifies and performs the leave call.
  *
  * @module
  */
@@ -36,16 +36,24 @@ export function parseRoomList(text: string): readonly RoomSummary[] {
 }
 
 /**
- * Web page for the room a cookie opens. The service derives a room's id from
- * the first 16 hexadecimal characters of its cookie's SHA-256 and serves the
- * WebUI under the MCP endpoint's origin, so the page needs no credential.
+ * Stable room id the chat-bridge server derives from a room cookie: the first
+ * 16 hexadecimal characters of the cookie's SHA-256.
+ * @param cookie - Room credential whose room id is wanted.
+ * @returns The room id the server and WebUI use for that room.
+ */
+export function roomIdOfCookie(cookie: string): string {
+  return createHash('sha256').update(cookie, 'utf8').digest('hex').slice(0, 16)
+}
+
+/**
+ * Web page for the room a cookie opens. The service serves the WebUI under
+ * the MCP endpoint's origin, so the page needs no credential.
  * @param url - chat-bridge MCP Streamable HTTP endpoint.
  * @param cookie - Room credential whose room page is wanted.
  * @returns Absolute WebUI URL of that room.
  */
 export function roomPageUrl(url: string, cookie: string): string {
-  const roomId = createHash('sha256').update(cookie, 'utf8').digest('hex').slice(0, 16)
-  return new URL(`/room/${roomId}`, new URL(url).origin).toString()
+  return new URL(`/room/${roomIdOfCookie(cookie)}`, new URL(url).origin).toString()
 }
 
 /**
@@ -148,6 +156,47 @@ export async function resolveRoom(
 export type LeaveRoomResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: 'unreachable' }
+
+/** Ownership fields `get_room_info` reports; the binder verifies them before switching rooms. */
+export interface RoomOwnership {
+  /** Room id of the room the cookie opens. */
+  readonly roomId: string
+  /** Parent room id; empty for a main room. */
+  readonly parentRoomId: string
+  /** Whether the room accepts writes; a closed sub-room stays readable. */
+  readonly status: 'open' | 'closed'
+}
+
+/**
+ * Read one room's ownership through `get_room_info` under its cookie.
+ * @param url - chat-bridge MCP Streamable HTTP endpoint.
+ * @param cookie - Room credential for the connection headers.
+ * @param timeoutMs - Bound on the connect and info calls.
+ * @returns The ownership fields, or undefined when the service is unreachable or answers without the expected JSON.
+ */
+export async function readRoomOwnership(url: string, cookie: string, timeoutMs: number): Promise<RoomOwnership | undefined> {
+  const connection = new BridgeConnection(url, cookie)
+  try {
+    await connection.connect()
+    const text = await connection.call('get_room_info', {}, timeoutMs, new AbortController().signal)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return undefined
+    }
+    if (typeof parsed !== 'object' || parsed === null) return undefined
+    const { room_id: roomId, parent_room_id: parentRoomId, status } = parsed as Record<string, unknown>
+    if (typeof roomId !== 'string' || roomId.length === 0) return undefined
+    if (typeof parentRoomId !== 'string') return undefined
+    if (status !== 'open' && status !== 'closed') return undefined
+    return { roomId, parentRoomId, status }
+  } catch {
+    return undefined
+  } finally {
+    await connection.close()
+  }
+}
 
 /**
  * Remove one bound member from its room. Leaving is idempotent on the server;

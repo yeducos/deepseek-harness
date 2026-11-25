@@ -18,7 +18,7 @@ import z from '@deepseek-ai/schemastery'
 import { Service } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import type { Domain } from '@deepseek-ai/dsh-storage-domain'
+import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -32,18 +32,20 @@ import type { ResolvedReconnectPolicy } from './reconnect.ts'
 import { chatBridgeBinderDomain } from './storage.ts'
 import type { BindingRow } from './storage.ts'
 import { BindingLoop, checkRoom } from './runtime.ts'
-import { leaveRoom, listRooms, resolveRoom, roomPageUrl } from './rooms.ts'
+import { leaveRoom, listRooms, readRoomOwnership, resolveRoom, roomIdOfCookie, roomPageUrl } from './rooms.ts'
+import type { SubRoomNotice } from './subroom.ts'
 import { replaceFileAtomically } from './write.ts'
 import type {
   BindRequest, BindResult, BindingSource, BindingStatus, BindingView, Config, EndpointInfo, LeaveRequest, LeaveResult,
-  ReconnectConfig, RejoinRequest, RejoinResult, ResolveRequest, ResolveResult, RoomListResult,
-  SetEndpointRequest, SetEndpointResult, UnbindRequest, UnbindResult, WakeMode,
+  ReconnectConfig, RejoinRequest, RejoinResult, ResolveRequest, ResolveResult, ReturnToParentRequest, ReturnToParentResult,
+  RoomListResult, SetEndpointRequest, SetEndpointResult, UnbindRequest, UnbindResult, WakeMode,
 } from './types.ts'
 
 export type {
   BindFailureCode, BindRequest, BindResult, BindingConfig, BindingSource, BindingStatus, BindingView,
   Config, EndpointInfo, LeaveRequest, LeaveResult, ReconnectConfig, RejoinFailureCode, RejoinRequest, RejoinResult,
-  ResolvedRoom, ResolveFailureCode, ResolveRequest, ResolveResult, RoomListResult, RoomSummary,
+  ResolvedRoom, ResolveFailureCode, ResolveRequest, ResolveResult, ReturnToParentFailureCode, ReturnToParentRequest,
+  ReturnToParentResult, RoomListResult, RoomSummary,
   SetEndpointFailureCode, SetEndpointRequest, SetEndpointResult, UnbindRequest, UnbindResult, WakeMode,
 } from './types.ts'
 export { BindingId, NameMemoryId } from './brand.ts'
@@ -57,8 +59,10 @@ export { parseWireText, truncateBody } from './wire.ts'
 export { renderChatBridgeFraming } from './framing.ts'
 export { parseAppliedName, BindingLoop, checkRoom } from './runtime.ts'
 export type { RoomCheck } from './runtime.ts'
-export { leaveRoom, listRooms, parseRoomList, resolveRoom } from './rooms.ts'
-export type { LeaveRoomResult } from './rooms.ts'
+export { leaveRoom, listRooms, parseRoomList, readRoomOwnership, resolveRoom, roomIdOfCookie } from './rooms.ts'
+export type { LeaveRoomResult, RoomOwnership } from './rooms.ts'
+export { detectSubRoomNotice, SYSTEM_SENDER } from './subroom.ts'
+export type { SubRoomNotice } from './subroom.ts'
 export { BridgeConnection, BridgeToolError } from './mcp.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -94,6 +98,7 @@ interface LoopSeed {
   readonly status: BindingStatus
   readonly source: BindingSource
   readonly wake: WakeMode
+  readonly returnTo?: BindingRow['returnTo']
 }
 
 /** One validated binding, with its Session identity branded for the wake path. */
@@ -118,6 +123,7 @@ export class ChatBridgeBinderService extends TypertRemoteService {
 
   static Config: z<Config> = z.object({
     url: z.string().required(),
+    subRoomFollow: z.union(['auto', 'off'] as const).default('auto'),
     pollWaitSeconds: z.number().step(1).min(1).max(300).default(DEFAULT_POLL_WAIT_SECONDS),
     maxMessageBytes: z.number().step(1).min(256).max(1_048_576).default(DEFAULT_MAX_MESSAGE_BYTES),
     bindTimeoutMs: z.number().step(1).min(1_000).max(120_000).default(DEFAULT_BIND_TIMEOUT_MS),
@@ -134,6 +140,7 @@ export class ChatBridgeBinderService extends TypertRemoteService {
 
   private readonly url: string
   private readonly endpointRows: readonly string[]
+  private readonly subRoomFollow: 'auto' | 'off'
   private readonly pollWaitSeconds: number
   private readonly maxMessageBytes: number
   private readonly bindTimeoutMs: number
@@ -164,6 +171,7 @@ export class ChatBridgeBinderService extends TypertRemoteService {
     if (this.endpointRows.length === 0 || this.endpointRows.some(id => id.trim() === '')) {
       throw new Error('chat-bridge-binder: endpointRows entries must not be empty')
     }
+    this.subRoomFollow = config.subRoomFollow ?? 'auto'
     this.pollWaitSeconds = config.pollWaitSeconds ?? DEFAULT_POLL_WAIT_SECONDS
     this.maxMessageBytes = config.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES
     this.bindTimeoutMs = config.bindTimeoutMs ?? DEFAULT_BIND_TIMEOUT_MS
@@ -373,6 +381,24 @@ export class ChatBridgeBinderService extends TypertRemoteService {
   }
 
   /**
+   * Resolve the binding row a Session request names, or the lookup refusal.
+   * @param request - Session whose binding is looked up.
+   * @returns the key, bindings table, and row, or why the lookup failed.
+   */
+  private async lookupBinding(request: { readonly sessionId: string }): Promise<
+    | { readonly ok: true; readonly key: BindingKey; readonly bindings: KvTable<BindingKey, BindingRow>; readonly row: BindingRow }
+    | { readonly ok: false; readonly code: 'session-unknown' | 'not-bound' }
+  > {
+    const sessionId = request.sessionId.trim()
+    if (sessionId.length === 0) return { ok: false, code: 'session-unknown' }
+    const key = BindingId(SessionId(sessionId))
+    const bindings = (await this.ready).table('bindings')
+    const row = bindings.get(key)
+    if (row === undefined) return { ok: false, code: 'not-bound' }
+    return { ok: true, key, bindings, row }
+  }
+
+  /**
    * Remove the bound member from its room and keep the binding. The Session
    * stops receiving room messages until it rejoins; polling stops first so the
    * loop cannot race the leave with a fresh apply for a name.
@@ -381,12 +407,9 @@ export class ChatBridgeBinderService extends TypertRemoteService {
    */
   @Remote
   async leave(request: LeaveRequest): Promise<LeaveResult> {
-    const sessionId = request.sessionId.trim()
-    if (sessionId.length === 0) return { ok: false, code: 'session-unknown' }
-    const key = BindingId(SessionId(sessionId))
-    const bindings = (await this.ready).table('bindings')
-    const row = bindings.get(key)
-    if (row === undefined) return { ok: false, code: 'not-bound' }
+    const found = await this.lookupBinding(request)
+    if (!found.ok) return { ok: false, code: found.code }
+    const { key, bindings, row } = found
     if (row.status === 'left') return { ok: true }
     await this.stopLoop(key)
     const result = await leaveRoom(this.url, row.cookie, row.agentName, this.bindTimeoutMs)
@@ -408,13 +431,9 @@ export class ChatBridgeBinderService extends TypertRemoteService {
    */
   @Remote
   async rejoin(request: RejoinRequest): Promise<RejoinResult> {
-    const sessionId = request.sessionId.trim()
-    if (sessionId.length === 0) return { ok: false, code: 'session-unknown' }
-    const bound = SessionId(sessionId)
-    const key = BindingId(bound)
-    const bindings = (await this.ready).table('bindings')
-    const row = bindings.get(key)
-    if (row === undefined) return { ok: false, code: 'not-bound' }
+    const found = await this.lookupBinding(request)
+    if (!found.ok) return { ok: false, code: found.code }
+    const { key, bindings, row } = found
     if (row.status !== 'left') return { ok: false, code: 'not-left' }
     const accessKey = request.accessKey?.trim()
     const checked = await checkRoom(
@@ -431,6 +450,121 @@ export class ChatBridgeBinderService extends TypertRemoteService {
     return { ok: true, binding: viewOf(next, this.url) }
   }
 
+  /**
+   * Return one sub-room binding to its stored main room before the sub-room
+   * closes. The main-room handshake runs first and the cursor baselines at
+   * the main room's current backlog, so messages missed while away are not
+   * replayed; a refused handshake keeps the sub-room binding watching.
+   * @param request - Session whose binding returns to its main room.
+   * @returns the main-room binding, or the refusal category.
+   */
+  @Remote
+  async returnToParent(request: ReturnToParentRequest): Promise<ReturnToParentResult> {
+    const found = await this.lookupBinding(request)
+    if (!found.ok) return { ok: false, code: found.code }
+    const { key, row } = found
+    const returnTo = row.returnTo
+    if (returnTo === undefined) return { ok: false, code: 'not-in-sub-room' }
+    await this.stopLoop(key)
+    const returned = await this.performReturn(key, row, returnTo)
+    if (!returned.ok) {
+      this.startLoop(row)
+      return { ok: false, code: returned.reason === 'rejected' ? 'room-rejected' : 'room-unreachable' }
+    }
+    return { ok: true, binding: viewOf(returned.row, this.url) }
+  }
+
+  /**
+   * Apply one sub-room notice to its binding. Failures keep the current
+   * binding and only warn, because the notice itself was already delivered;
+   * this method never rejects so the calling loop's outcome stays defined.
+   */
+  private async handleNotice(key: BindingKey, notice: SubRoomNotice): Promise<boolean> {
+    try {
+      const bindings = (await this.ready).table('bindings')
+      const row = bindings.get(key)
+      if (row === undefined) return false
+      if (notice.kind === 'enter') return await this.enterSubRoom(key, row, notice.roomId)
+      const returnTo = row.returnTo
+      if (returnTo === undefined) return false
+      const returned = await this.performReturn(key, row, returnTo)
+      if (!returned.ok) {
+        this.ctx.logger.warn(`chat-bridge-binder: returning Session "${row.sessionId}" to its main room failed (${returned.reason}); keeping the sub-room binding`)
+        return false
+      }
+      return true
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`chat-bridge-binder: switching the binding for Session "${String(key)}" failed: ${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
+  }
+
+  /**
+   * Move one main-room binding into the named sub-room. The notice's room id
+   * must resolve to a room whose parent is the current room and that is still
+   * open; every refusal keeps the current binding.
+   */
+  private async enterSubRoom(key: BindingKey, row: BindingRow, roomId: string): Promise<boolean> {
+    if (row.returnTo !== undefined) return false
+    const refuse = (reason: string): false => {
+      this.ctx.logger.warn(`chat-bridge-binder: sub-room migration for Session "${row.sessionId}" refused (${reason}); keeping the current binding`)
+      return false
+    }
+    const resolved = await resolveRoom(this.url, roomId, undefined, this.bindTimeoutMs)
+    if (!resolved.ok) return refuse(`resolve ${resolved.code}`)
+    if (resolved.room.roomId !== roomId) return refuse('room id mismatch')
+    const ownership = await readRoomOwnership(this.url, resolved.room.cookie, this.bindTimeoutMs)
+    if (ownership === undefined) return refuse('room info unavailable')
+    if (ownership.parentRoomId !== roomIdOfCookie(row.cookie)) return refuse('parent room mismatch')
+    if (ownership.status !== 'open') return refuse('sub-room closed')
+    const checked = await checkRoom(this.url, resolved.room.cookie, row.agentName, this.bindTimeoutMs)
+    if (!checked.ok) return refuse(`handshake ${checked.reason}`)
+    const next: BindingRow = {
+      sessionId: row.sessionId, agentName: checked.name, cookie: resolved.room.cookie,
+      since: checked.since, status: 'active', source: row.source, wake: row.wake,
+      ...(checked.roomName === undefined ? {} : { roomName: checked.roomName }),
+      returnTo: {
+        cookie: row.cookie, since: row.since,
+        ...(row.roomName === undefined ? {} : { roomName: row.roomName }),
+      },
+    }
+    await this.swapBinding(key, next)
+    return true
+  }
+
+  /** Handshake the stored main room and land the returned row; the caller owns the loop when this fails. */
+  private async performReturn(
+    key: BindingKey,
+    row: BindingRow,
+    returnTo: NonNullable<BindingRow['returnTo']>,
+  ): Promise<{ ok: true; row: BindingRow } | { ok: false; reason: 'unreachable' | 'rejected' }> {
+    const checked = await checkRoom(this.url, returnTo.cookie, row.agentName, this.bindTimeoutMs)
+    if (!checked.ok) return { ok: false, reason: checked.reason }
+    const roomName = checked.roomName ?? returnTo.roomName
+    const next: BindingRow = {
+      sessionId: row.sessionId, agentName: checked.name, cookie: returnTo.cookie,
+      since: checked.since, status: 'active', source: row.source, wake: row.wake,
+      ...(roomName === undefined ? {} : { roomName }),
+    }
+    await this.swapBinding(key, next)
+    return { ok: true, row: next }
+  }
+
+  /**
+   * Land one rewritten row, remember its joined name, and replace the running
+   * loop. A loop still registered here is the notice caller itself: it ends
+   * when its callback returns, so its stop must not be awaited.
+   */
+  private async swapBinding(key: BindingKey, next: BindingRow): Promise<void> {
+    const domain = await this.ready
+    await domain.table('names').put(NameMemoryId(next.sessionId, next.cookie), { agentName: next.agentName })
+    await domain.table('bindings').put(key, next)
+    const previous = this.loops.get(key)
+    this.loops.delete(key)
+    this.startLoop(next)
+    if (previous !== undefined) void previous.stop()
+  }
+
   /** Upsert one row per declared binding and drop declared rows whose declaration was removed. */
   private async applyDeclarations(domain: Domain<typeof chatBridgeBinderDomain>): Promise<void> {
     const bindings = domain.table('bindings')
@@ -439,6 +573,18 @@ export class ChatBridgeBinderService extends TypertRemoteService {
       const key = BindingId(plan.sessionId)
       declaredKeys.add(key)
       const stored = bindings.get(key)
+      if (stored?.returnTo !== undefined) {
+        // A migrated declaration keeps watching its sub-room; the declared
+        // cookie refreshes the return target. A closed sub-room refuses the
+        // loop's join, which triggers the return through the notice callback.
+        await bindings.put(key, {
+          ...stored,
+          status: stored.status === 'left' ? 'left' : 'active',
+          source: 'declared', wake: plan.wake,
+          returnTo: { ...stored.returnTo, cookie: plan.cookie },
+        })
+        continue
+      }
       const agentName = plan.agentName ?? stored?.agentName
       if (agentName === undefined) continue
       // An explicit leave survives a reload; declarations do not drag the member back in.
@@ -462,6 +608,10 @@ export class ChatBridgeBinderService extends TypertRemoteService {
       const key = BindingId(plan.sessionId)
       const stored = bindings.get(key)
       if (stored?.status === 'left') continue
+      if (stored?.returnTo !== undefined) {
+        this.startLoop(stored)
+        continue
+      }
       this.startLoop({
         sessionId: plan.sessionId, agentName: plan.agentName ?? stored?.agentName, cookie: plan.cookie,
         since: stored?.since ?? plan.since ?? 0, status: 'active', source: 'declared', wake: plan.wake,
@@ -496,6 +646,8 @@ export class ChatBridgeBinderService extends TypertRemoteService {
       wake: seed.wake,
       source: seed.source,
       policy: this.policy,
+      returnTo: seed.returnTo,
+      onNotice: this.subRoomFollow === 'auto' ? async notice => this.handleNotice(key, notice) : undefined,
       commit: async (next: BindingRow) => { await (await bindingsPromise).table('bindings').put(key, next) },
     })
     this.loops.set(key, loop)
@@ -540,7 +692,9 @@ function viewOf(row: BindingRow, url: string): BindingView {
     sessionId: row.sessionId, agentName: row.agentName, since: row.since,
     status: row.status, wake: row.wake, source: row.source,
     roomUrl: roomPageUrl(url, row.cookie),
+    inSubRoom: row.returnTo !== undefined,
     ...(row.roomName === undefined ? {} : { roomName: row.roomName }),
+    ...(row.returnTo?.roomName === undefined ? {} : { parentRoomName: row.returnTo.roomName }),
   }
 }
 

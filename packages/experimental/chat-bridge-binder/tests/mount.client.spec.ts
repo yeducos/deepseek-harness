@@ -8,8 +8,8 @@ import type { InjectParams, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { RemoteError, type RemoteResult, type TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type {
-  BindResult, BindingView, EndpointInfo, LeaveResult, RejoinResult, ResolveResult, RoomListResult, SetEndpointResult,
-  UnbindResult,
+  BindResult, BindingView, EndpointInfo, LeaveResult, RejoinResult, ResolveResult, ReturnToParentResult, RoomListResult,
+  SetEndpointResult, UnbindResult,
 } from '../src/types.ts'
 import type { BindingActionInjected } from '../src/client/BindingAction.tsx'
 import { inject, mountBinding } from '../src/client/mount.ts'
@@ -20,6 +20,7 @@ const view: BindingView = {
   sessionId: SESSION, agentName: 'AI-Worker-01', since: 0,
   status: 'active', wake: 'idle-only', source: 'runtime',
   roomUrl: 'http://127.0.0.1:8200/room/6ca13d52ca70c883',
+  inSubRoom: false,
 }
 
 async function fixture(): Promise<{
@@ -31,6 +32,7 @@ async function fixture(): Promise<{
   bind: ReturnType<typeof vi.fn>
   leave: ReturnType<typeof vi.fn>
   rejoin: ReturnType<typeof vi.fn>
+  returnToParent: ReturnType<typeof vi.fn>
   unbind: ReturnType<typeof vi.fn>
   endpoint: ReturnType<typeof vi.fn>
   setEndpoint: ReturnType<typeof vi.fn>
@@ -57,6 +59,9 @@ async function fixture(): Promise<{
   }))
   const leave = vi.fn<() => Promise<RemoteResult<LeaveResult>>>(async () => ({ ok: true, value: { ok: true } }))
   const rejoin = vi.fn<() => Promise<RemoteResult<RejoinResult>>>(async () => ({ ok: true, value: { ok: true, binding: view } }))
+  const returnToParent = vi.fn<() => Promise<RemoteResult<ReturnToParentResult>>>(async () => ({
+    ok: true, value: { ok: true, binding: view },
+  }))
   const unbind = vi.fn<() => Promise<RemoteResult<UnbindResult>>>(async () => ({ ok: true, value: { ok: true, removed: true } }))
   const endpoint = vi.fn<() => Promise<RemoteResult<EndpointInfo>>>(async () => ({
     ok: true, value: { url: 'http://127.0.0.1:8200/mcp' },
@@ -76,6 +81,7 @@ async function fixture(): Promise<{
     readonly bind = bind
     readonly leave = leave
     readonly rejoin = rejoin
+    readonly returnToParent = returnToParent
     readonly unbind = unbind
     readonly endpoint = endpoint
     readonly setEndpoint = setEndpoint
@@ -92,7 +98,7 @@ async function fixture(): Promise<{
   await ctx.plugin({ inject, apply: (child) => { ui = child } })
   expect(() => { Reflect.get(ui!.remote, 'chatBridgeBinder') }).toThrow(/without inject/)
   return {
-    ctx, ui: ui!, list, rooms, resolve, bind, leave, rejoin, unbind, endpoint, setEndpoint, unmount,
+    ctx, ui: ui!, list, rooms, resolve, bind, leave, rejoin, returnToParent, unbind, endpoint, setEndpoint, unmount,
   }
 }
 
@@ -103,6 +109,7 @@ function face(value: Record<string, unknown>): asserts value is Record<string, u
   assert(typeof value.bind === 'function')
   assert(typeof value.leave === 'function')
   assert(typeof value.rejoin === 'function')
+  assert(typeof value.returnToParent === 'function')
   assert(typeof value.unbind === 'function')
   assert(typeof value.endpoint === 'function')
   assert(typeof value.setEndpoint === 'function')
@@ -132,6 +139,7 @@ it('registers the header action and forwards every operation through the Remote'
     expect(await bound.resolve({ value: 'room-1' })).toMatchObject({ ok: true, room: { cookie: 'c' } })
     expect(await bound.leave({ sessionId: SESSION })).toEqual({ ok: true })
     expect(await bound.rejoin({ sessionId: SESSION })).toEqual({ ok: true, binding: view })
+    expect(await bound.returnToParent({ sessionId: SESSION })).toEqual({ ok: true, binding: view })
     expect(await bound.unbind(SESSION)).toEqual({ ok: true, removed: true })
     expect(await bound.endpoint()).toEqual({ url: 'http://127.0.0.1:8200/mcp' })
     expect(await bound.setEndpoint({ url: 'https://bridge.example.com/mcp' })).toEqual({
@@ -142,11 +150,13 @@ it('registers the header action and forwards every operation through the Remote'
     expect(b.resolve).toHaveBeenCalledWith({ value: 'room-1' })
     expect(b.leave).toHaveBeenCalledWith({ sessionId: SESSION })
     expect(b.rejoin).toHaveBeenCalledWith({ sessionId: SESSION })
+    expect(b.returnToParent).toHaveBeenCalledWith({ sessionId: SESSION })
     expect(b.unbind).toHaveBeenCalledWith({ sessionId: SESSION })
     b.bind.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'bind blocked', {}) })
     b.resolve.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'resolve blocked', {}) })
     b.leave.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'leave blocked', {}) })
     b.rejoin.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'rejoin blocked', {}) })
+    b.returnToParent.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'returnToParent blocked', {}) })
     b.unbind.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'unbind blocked', {}) })
     b.endpoint.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'endpoint blocked', {}) })
     b.setEndpoint.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'setEndpoint blocked', {}) })
@@ -155,6 +165,7 @@ it('registers the header action and forwards every operation through the Remote'
     await expect(bound.resolve({ value: 'room-1' })).rejects.toThrow('resolve blocked')
     await expect(bound.leave({ sessionId: SESSION })).rejects.toThrow('leave blocked')
     await expect(bound.rejoin({ sessionId: SESSION })).rejects.toThrow('rejoin blocked')
+    await expect(bound.returnToParent({ sessionId: SESSION })).rejects.toThrow('returnToParent blocked')
     await expect(bound.rooms()).rejects.toThrow('rooms blocked')
     await expect(bound.unbind(SESSION)).rejects.toThrow('unbind blocked')
     await expect(bound.endpoint()).rejects.toThrow('endpoint blocked')

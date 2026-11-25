@@ -316,6 +316,14 @@
   line-height: 16px;
 }
 
+/* Marks a binding that currently watches a sub-room instead of its main room. */
+.subRoomChip {
+  padding: 0 6px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-fill-l2);
+  color: var(--dsw-alias-label-secondary);
+}
+
 /* The primary action stays on the panel's bottom edge. */
 .footer {
   display: flex;

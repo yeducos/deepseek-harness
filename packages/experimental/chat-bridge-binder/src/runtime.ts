@@ -3,7 +3,9 @@
  * wake the bound Session with the addressed messages, and commit the durable
  * cursor only after the Session persisted the delivery. Iteration failures
  * retry on a bounded exponential backoff; exhausting the budget gives up the
- * loop until the plugin reloads.
+ * loop until the plugin reloads. Sub-room migration and close notices go to
+ * the service's rebind callback after the cursor commit, and a join refusal
+ * from a closed sub-room triggers the same return.
  *
  * @module
  */
@@ -21,6 +23,9 @@ import type {} from '@deepseek-ai/dsh-agent'
 import { BridgeConnection, BridgeToolError } from './mcp.ts'
 import { renderChatBridgeFraming } from './framing.ts'
 import { parseMemberLastReadId, parseWireText, truncateBody } from './wire.ts'
+import { detectSubRoomNotice } from './subroom.ts'
+import type { SubRoomNotice } from './subroom.ts'
+import { roomIdOfCookie } from './rooms.ts'
 import type { ResolvedReconnectPolicy } from './reconnect.ts'
 import type { BindingRow } from './storage.ts'
 import type { BindingSource, BridgeMessage, WakeMode } from './types.ts'
@@ -108,6 +113,15 @@ export interface BindingLoopOptions {
   readonly source: BindingSource
   /** Resolved reconnect policy. */
   readonly policy: ResolvedReconnectPolicy
+  /** Stored main-room return target while this loop watches a sub-room; absent in a main room. */
+  readonly returnTo?: BindingRow['returnTo']
+  /**
+   * Rebind callback for one sub-room notice, invoked after the cursor commit
+   * so a notice is never processed twice. Resolves whether the binding moved
+   * and this loop must end; a failed switch resolves false and keeps polling.
+   * The callback never rejects.
+   */
+  readonly onNotice?: ((notice: SubRoomNotice) => Promise<boolean>) | undefined
   /** Durable row write; the cursor commits only after a wake flushed. */
   readonly commit: (row: BindingRow) => Promise<void>
 }
@@ -156,6 +170,12 @@ export class BindingLoop {
         this.failures = 0
       } catch (error) {
         if (this.halt.signal.aborted) return
+        if (this.options.onNotice !== undefined && this.options.returnTo !== undefined
+          && error instanceof BridgeToolError && error.message.includes('room-closed')) {
+          // The sub-room closed while this connection was down, so the join
+          // refusal is the return trigger; a failed return retries on the backoff below.
+          if (await this.options.onNotice({ kind: 'return', parentRoomId: roomIdOfCookie(this.options.returnTo.cookie) })) return
+        }
         if (!policy.enabled) {
           ctx.logger.error(`chat-bridge-binder: binding for Session "${sessionId}" failed and reconnect is disabled; reload the plugin or restart the Host to retry: ${describeError(error)}`)
           return
@@ -198,6 +218,8 @@ export class BindingLoop {
       } catch (error) {
         // A name that was never applied falls back to the apply flow; transport failures propagate.
         if (!(error instanceof BridgeToolError)) throw error
+        // A closed sub-room refuses every name; the run loop turns this refusal into the return.
+        if (error.message.includes('room-closed')) throw error
         this.options.ctx.logger.warn(`chat-bridge-binder: joining as "${name}" failed; applying for a new name: ${describeError(error)}`)
       }
     }
@@ -239,6 +261,12 @@ export class BindingLoop {
     const deliverable = parsed.messages.filter(message =>
       message.id > this.since
       && (this.options.wake === 'idle-only' || message.target === reader))
+    // A close notice is a broadcast, so notice detection reads every new
+    // message rather than the wake-filtered batch; `always` mode still returns.
+    const notice = this.options.onNotice === undefined ? undefined : detectSubRoomNotice(
+      parsed.messages.filter(message => message.id > this.since),
+      this.options.returnTo === undefined ? undefined : roomIdOfCookie(this.options.returnTo.cookie),
+    )
     if (deliverable.length > 0) {
       const outcome = await this.deliver(reader, deliverable)
       if (outcome === 'stopped') return false
@@ -251,6 +279,11 @@ export class BindingLoop {
       await this.commit(reader, parsed.maxSeenId)
     } else if (parsed.messages.length === 0) {
       if (!await this.sleep(EMPTY_POLL_FLOOR_MS)) return false
+    }
+    // The cursor commit above deduplicates the notice; a completed switch ends
+    // this loop, while a refused one keeps polling the current room.
+    if (notice !== undefined && this.options.onNotice !== undefined) {
+      return !await this.options.onNotice(notice)
     }
     return true
   }
@@ -293,12 +326,13 @@ export class BindingLoop {
     this.since = since
   }
 
-  /** One durable row for this binding's current name, cursor, scope, and source. */
+  /** One durable row for this binding's current name, cursor, scope, source, and return target. */
   private row(agentName: string, since: number): BindingRow {
     return {
       sessionId: this.options.sessionId, agentName, cookie: this.options.cookie,
       since, status: 'active', source: this.options.source, wake: this.options.wake,
       ...(this.roomName === undefined ? {} : { roomName: this.roomName }),
+      ...(this.options.returnTo === undefined ? {} : { returnTo: this.options.returnTo }),
     }
   }
 

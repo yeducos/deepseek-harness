@@ -6,8 +6,8 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {
-  BindResult, BindingView, EndpointInfo, LeaveResult, RejoinResult, ResolveResult, RoomListResult, RoomSummary,
-  SetEndpointFailureCode, SetEndpointRequest, SetEndpointResult, UnbindResult, WakeMode,
+  BindResult, BindingView, EndpointInfo, LeaveResult, RejoinResult, ResolveResult, ReturnToParentResult, RoomListResult,
+  RoomSummary, SetEndpointFailureCode, SetEndpointRequest, SetEndpointResult, UnbindResult, WakeMode,
 } from '../types.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { NS } from './locales.ts'
@@ -40,6 +40,8 @@ export interface BindingActionInjected {
     readonly sessionId: string
     readonly accessKey?: string
   }) => Promise<RejoinResult>
+  /** Move this Session's binding from its sub-room back to the main room. */
+  readonly returnToParent: (request: { readonly sessionId: string }) => Promise<ReturnToParentResult>
   /** Remove this Session's runtime binding. */
   readonly unbind: (sessionId: string) => Promise<UnbindResult>
   /** The chat-bridge service address this Host loaded from its configuration. */
@@ -68,6 +70,7 @@ const FAILURE_COPY = {
   'resolution-unsupported': 'error.resolution-unsupported',
   'not-bound': 'error.not-bound',
   'not-left': 'error.not-left',
+  'not-in-sub-room': 'error.not-in-sub-room',
 } as const satisfies Record<string, ChatBridgeBinderKey>
 
 /** Service-address refusal codes that carry their own localized copy. */
@@ -89,7 +92,7 @@ const ENDPOINT_FAILURE_COPY = {
  * @returns the trigger and its popover panel.
  */
 export function BindingAction({
-  sessionId, list, rooms, resolve, bind, leave, rejoin, unbind, endpoint, setEndpoint, t,
+  sessionId, list, rooms, resolve, bind, leave, rejoin, returnToParent, unbind, endpoint, setEndpoint, t,
 }: BindingActionProps) {
   const [open, setOpen] = useState(false)
   const [binding, setBinding] = useState<BindingView | null | undefined>(undefined)
@@ -299,6 +302,23 @@ export function BindingAction({
       }
       setBinding(result.binding)
       setRejoinKey('')
+    } catch {
+      setError(t('error.generic'))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  const returnBinding = async (): Promise<void> => {
+    setWorking(true)
+    setError(undefined)
+    try {
+      const result = await returnToParent({ sessionId })
+      if (!result.ok) {
+        setError(t(FAILURE_COPY[result.code]))
+        return
+      }
+      setBinding(result.binding)
     } catch {
       setError(t('error.generic'))
     } finally {
@@ -567,7 +587,18 @@ export function BindingAction({
                           </>
                         )
                         : null}
+                      {binding.inSubRoom
+                        ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className={css.subRoomChip}>{t('subRoom')}</span>
+                          </>
+                        )
+                        : null}
                     </div>
+                    {binding.inSubRoom && binding.parentRoomName !== undefined
+                      ? <div className={css.hint}>{t('subRoom.parent', { room: binding.parentRoomName })}</div>
+                      : null}
                     {binding.status === 'left'
                       ? (
                         <label className={css.field}>
@@ -595,6 +626,19 @@ export function BindingAction({
                       >
                         {t('openRoom')}
                       </Button>
+                      {binding.inSubRoom
+                        ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={working}
+                            onClick={() => { void returnBinding() }}
+                          >
+                            {working ? t('working') : t('returnToParent')}
+                          </Button>
+                        )
+                        : null}
                       {binding.status === 'left'
                         ? (
                           <Button

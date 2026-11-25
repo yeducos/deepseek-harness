@@ -5,7 +5,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { BindingAction, type BindingActionProps } from '../src/client/BindingAction.tsx'
 import { zh } from '../src/client/locales.ts'
-import type { BindingView, BindResult, RoomListResult, RoomSummary, UnbindResult } from '../src/types.ts'
+import type { BindingView, BindResult, ReturnToParentResult, RoomListResult, RoomSummary, UnbindResult } from '../src/types.ts'
 
 afterEach(() => {
   cleanup()
@@ -22,6 +22,7 @@ function binding(over: Partial<BindingView> = {}): BindingView {
     status: 'active', wake: 'idle-only', source: 'runtime',
     roomUrl: 'http://127.0.0.1:8200/room/6ca13d52ca70c883',
     roomName: 'Room One',
+    inSubRoom: false,
     ...over,
   }
 }
@@ -45,6 +46,7 @@ function props(
     resolve: async () => ({ ok: false, code: 'room-unknown' }),
     leave: async () => ({ ok: true }),
     rejoin: async () => ({ ok: false, code: 'not-bound' }),
+    returnToParent: async () => ({ ok: false, code: 'not-in-sub-room' }),
     endpoint: async () => ({ url: 'http://127.0.0.1:8200/mcp' }),
     setEndpoint: async request => ({ ok: true, url: request.url, restartRequired: true }),
     ...over,
@@ -92,6 +94,7 @@ describe('BindingAction binding', () => {
       sessionId: SESSION, agentName: 'AI-Worker-01', since: 0,
       status: 'active', wake: 'idle-only', source: 'runtime',
       roomUrl: 'http://127.0.0.1:8200/room/6ca13d52ca70c883',
+      inSubRoom: false,
     }
     render(<BindingAction {...props(async () => [unnamed])} />)
     await settle()
@@ -441,6 +444,69 @@ describe('BindingAction bound state', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh['unbind'] })) })
     expect(screen.getByRole('alert').textContent).toBe(zh['error.declared-binding'])
     expect(screen.getByText(zh['boundAs'].replace('{name}', 'AI-Worker-01'))).toBeDefined()
+  })
+})
+
+describe('BindingAction sub-room', () => {
+  const sub = (over: Partial<BindingView> = {}): BindingView =>
+    binding({ inSubRoom: true, parentRoomName: 'Main Hall', roomName: 'Plan refinement', ...over })
+
+  it('marks a sub-room binding with its parent room and returns it to the main room', async () => {
+    const returnToParent = vi.fn<BindingActionProps['returnToParent']>(async () => ({ ok: true, binding: binding() }))
+    render(<BindingAction {...props(async () => [sub()], undefined, undefined, undefined, { returnToParent })} />)
+    await settle()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: boundTrigger('AI-Worker-01', 'Plan refinement') })) })
+    expect(screen.getByText(zh['subRoom'])).toBeDefined()
+    expect(screen.getByText(zh['subRoom.parent'].replace('{room}', 'Main Hall'))).toBeDefined()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh['returnToParent'] })) })
+    expect(returnToParent).toHaveBeenCalledWith({ sessionId: SESSION })
+    expect(screen.queryByText(zh['subRoom'])).toBeNull()
+    expect(screen.queryByRole('button', { name: zh['returnToParent'] })).toBeNull()
+  })
+
+  it('surfaces a refused return and a thrown return without losing the sub-room binding', async () => {
+    const returnToParent = vi.fn<BindingActionProps['returnToParent']>()
+      .mockResolvedValueOnce({ ok: false, code: 'room-unreachable' })
+      .mockRejectedValueOnce(new Error('offline'))
+    render(<BindingAction {...props(async () => [sub()], undefined, undefined, undefined, { returnToParent })} />)
+    await settle()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: boundTrigger('AI-Worker-01', 'Plan refinement') })) })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh['returnToParent'] })) })
+    expect(screen.getByRole('alert').textContent).toBe(zh['error.room-unreachable'])
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh['returnToParent'] })) })
+    expect(screen.getByRole('alert').textContent).toBe(zh['error.generic'])
+    expect(screen.getByText(zh['subRoom'])).toBeDefined()
+  })
+
+  it('shows the chip without a parent hint when the parent room is unnamed', async () => {
+    const { parentRoomName: _parentRoomName, ...unnamed } = sub()
+    render(<BindingAction {...props(async () => [unnamed])} />)
+    await settle()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: boundTrigger('AI-Worker-01', 'Plan refinement') })) })
+    expect(screen.getByText(zh['subRoom'])).toBeDefined()
+    expect(screen.queryByText(/主房间：/)).toBeNull()
+  })
+
+  it('offers no return action for a main-room binding', async () => {
+    render(<BindingAction {...props(async () => [binding()])} />)
+    await settle()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: boundTrigger() })) })
+    expect(screen.queryByText(zh['subRoom'])).toBeNull()
+    expect(screen.queryByRole('button', { name: zh['returnToParent'] })).toBeNull()
+  })
+
+  it('shows the working label while a return is in flight', async () => {
+    let resolveReturn!: (value: ReturnToParentResult) => void
+    const returnToParent = vi.fn<BindingActionProps['returnToParent']>(
+      () => new Promise<ReturnToParentResult>((resolve) => { resolveReturn = resolve }),
+    )
+    render(<BindingAction {...props(async () => [sub()], undefined, undefined, undefined, { returnToParent })} />)
+    await settle()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: boundTrigger('AI-Worker-01', 'Plan refinement') })) })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh['returnToParent'] })) })
+    expect(screen.getAllByRole('button', { name: zh['working'] }).length).toBeGreaterThan(0)
+    await act(async () => { resolveReturn({ ok: true, binding: binding() }) })
+    expect(screen.queryByText(zh['subRoom'])).toBeNull()
   })
 })
 

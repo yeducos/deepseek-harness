@@ -735,6 +735,7 @@ it('binds a live Session at runtime without a declaration and wakes it', async (
       status: 'active', wake: 'idle-only', source: 'runtime',
       roomUrl: roomPageUrl(fake.url, 'runtime-cookie'),
       roomName: '测试房间',
+      inSubRoom: false,
     },
   })
   expect(table(test).get(BindingId('original'))).toMatchObject({
@@ -782,6 +783,7 @@ it('lists runtime bindings without exposing the room cookie', async () => {
     status: 'active', wake: 'always', source: 'runtime',
     roomUrl: roomPageUrl(fake.url, 'secret-cookie'),
     roomName: '测试房间',
+    inSubRoom: false,
   }])
   expect(JSON.stringify(rows)).not.toContain('secret-cookie')
 })

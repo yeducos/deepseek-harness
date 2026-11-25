@@ -39,6 +39,11 @@ export interface BindingConfig {
 export interface Config {
   /** chat-bridge MCP Streamable HTTP endpoint, such as `http://host:8200/mcp`. */
   url: string
+  /**
+   * Whether sub-room migration and close notices rebind automatically
+   * (default `auto`); `off` delivers the notices without switching rooms.
+   */
+  subRoomFollow?: 'auto' | 'off'
   /** Long-poll duration per get_messages call, in seconds (default 60). */
   pollWaitSeconds?: number
   /** Per-message UTF-8 byte budget applied before delivery (default 16384). */
@@ -104,6 +109,10 @@ export interface BindingView {
   readonly agentName: string
   /** Display name of the bound room, once the join handshake has reported it. */
   readonly roomName?: string
+  /** Whether the binding currently watches a sub-room instead of its main room. */
+  readonly inSubRoom: boolean
+  /** Display name of the main room a sub-room binding returns to, when known. */
+  readonly parentRoomName?: string
   /** Cursor the next poll starts from. */
   readonly since: number
   /** Whether the binding is currently watching the room. */
@@ -221,6 +230,25 @@ export type RejoinFailureCode =
 export type RejoinResult =
   | { readonly ok: true; readonly binding: BindingView }
   | { readonly ok: false; readonly code: RejoinFailureCode }
+
+/** Return one sub-room binding to its main room before the sub-room closes. */
+export interface ReturnToParentRequest {
+  /** Session whose binding leaves its sub-room for the stored main room. */
+  readonly sessionId: string
+}
+
+/** Why a manual return to the main room was refused. */
+export type ReturnToParentFailureCode =
+  | 'session-unknown'
+  | 'not-bound'
+  | 'not-in-sub-room'
+  | 'room-unreachable'
+  | 'room-rejected'
+
+/** Manual-return outcome; the cursor baselines at the main room's current backlog. */
+export type ReturnToParentResult =
+  | { readonly ok: true; readonly binding: BindingView }
+  | { readonly ok: false; readonly code: ReturnToParentFailureCode }
 
 /** One public chat-bridge room as `list_rooms` reports it; no credential is included. */
 export interface RoomSummary {

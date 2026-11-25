@@ -52,6 +52,11 @@ export async function mountBinding(ctx: Context, contribution: TypertRemoteContr
         if (!result.ok) throw result.error
         return result.value
       },
+      returnToParent: async (request) => {
+        const result = await child.remote.chatBridgeBinder.returnToParent(request)
+        if (!result.ok) throw result.error
+        return result.value
+      },
       unbind: async (sessionId) => {
         const result = await child.remote.chatBridgeBinder.unbind({ sessionId })
         if (!result.ok) throw result.error
