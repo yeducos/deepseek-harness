@@ -145,6 +145,17 @@ it('delivers the migration notice and rebinds to the verified sub-room', async (
   expect(wakeText(test, 1)).toContain('sub instruction')
 })
 
+it('switches into the sub-room even when the Session already read the migration notice', async () => {
+  const { fake, test } = await fixture()
+  await bindMain(test)
+  await idle(fake, MAIN_COOKIE)
+  const id = fake.notifyMigration('AI-Worker-01', SUB_COOKIE)
+  // The Session's own chat-bridge reads acknowledge the notice before the next poll.
+  fake.state.readCursors.set('AI-Worker-01', id)
+  await vi.waitFor(() => { expect(table(test).get(BindingId('original'))?.cookie).toBe(SUB_COOKIE) })
+  expect(table(test).get(BindingId('original'))?.returnTo).toMatchObject({ cookie: MAIN_COOKIE })
+})
+
 it('returns to the main room on the close notice without replaying the gap', async () => {
   const { fake, test } = await fixture()
   await bindMain(test)

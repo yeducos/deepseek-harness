@@ -251,8 +251,10 @@ export class BindingLoop {
 
   /** Poll once, deliver addressed messages, and commit the cursor. */
   private async pollBatch(reader: string): Promise<boolean> {
+    // The member read cursor is shared with the Session's own chat-bridge reads,
+    // which can consume a migration notice mid-turn; the durable cursor alone deduplicates this loop.
     const text = await this.call('get_messages', {
-      since: this.since, reader, for_member: reader, wait_seconds: this.options.pollWaitSeconds,
+      since: this.since, reader, for_member: reader, wait_seconds: this.options.pollWaitSeconds, include_read: true,
     })
     const parsed = parseWireText(text)
     for (const id of parsed.unparsedIds) {
@@ -408,8 +410,10 @@ export async function checkRoom(
       joined = parseAppliedName(applied)
       roomName = parseJoinedRoomName(await join(joined))
     }
+    // The baseline must cover the whole active window, including messages the
+    // member read cursor already hides, so a return never replays delivered work.
     const window = await connection.call(
-      'get_messages', { since: 0, wait_seconds: 0, for_member: joined, reader: joined }, timeoutMs, signal,
+      'get_messages', { since: 0, wait_seconds: 0, for_member: joined, reader: joined, include_read: true }, timeoutMs, signal,
     )
     return {
       ok: true, name: joined, since: parseWireText(window).maxSeenId,

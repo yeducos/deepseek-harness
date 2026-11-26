@@ -152,7 +152,9 @@ function render(
   const lines = ['[新消息]']
   for (const message of visible) {
     const target = message.target === undefined ? '' : ` → ${message.target}`
-    lines.push(`[${message.id}] [AI] 未读 ${message.sender}${target} (${message.sentAt}): ${message.body}`)
+    // The server tags every non-chat message, so system notices carry kind=system in the header.
+    const kind = message.sender === '系统' ? ' kind=system' : ''
+    lines.push(`[${message.id}] [AI] 未读${kind} ${message.sender}${target} (${message.sentAt}): ${message.body}`)
   }
   lines.push(`[协作状态] 房间成员: ${memberCount} 人, 在线: 1 人`)
   lines.push(`[阅读状态] reader=${reader ?? ''} read_through=${since} max_message_id=${messages.length} unread=${visible.length} unread_human=0 attention_required=False`)
@@ -189,6 +191,8 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
   }
   const cookies: Array<string | undefined> = []
   const polls = new Map<string, number>()
+  /** Delivery cursor noted by get_messages polls, separate from acknowledged reads. */
+  const delivered = new Map<string, number>()
   let requests = 0
   const waiters: Array<() => void> = []
   let currentCookie: string | undefined
@@ -334,16 +338,27 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
         include_own: z.boolean().optional(),
         wait_for_turn: z.boolean().optional(),
       }),
-    }, async ({ since, reader, wait_seconds }): Promise<CallToolResult> => {
+    }, async ({ since, reader, wait_seconds, include_read }): Promise<CallToolResult> => {
       if (faults.toolErrorText !== undefined) {
         const content = faults.toolErrorText
         faults.toolErrorText = undefined
         return toolError(content)
       }
       if (faults.getMessagesText !== undefined) return text(faults.getMessagesText())
-      const cursor = since ?? 0
+      const requested = since ?? 0
       const wait = Math.min(wait_seconds ?? 0, 2)
+      // The real server lowers the window to the member read cursor unless include_read
+      // bypasses it; polls that return messages also note delivery into that cursor.
+      const acknowledged = reader === undefined ? 0 : state.readCursors.get(reader) ?? 0
+      const cursor = include_read ? requested : Math.max(requested, acknowledged, delivered.get(reader) ?? 0)
       const messages = (currentCookie === undefined ? undefined : state.subs.get(currentCookie))?.messages ?? state.messages
+      const noteDelivery = (rendered: string): void => {
+        if (reader === undefined || !rendered.startsWith('[新消息]') || (requested === 0 && wait === 0)) return
+        const visible = messages.filter(message =>
+          message.id > cursor && (message.target === undefined || message.target === reader))
+        if (visible.length === 0) return
+        delivered.set(reader, Math.max(delivered.get(reader) ?? 0, ...visible.map(message => message.id)))
+      }
       let rendered = render(messages, state.names.size, cursor, reader, wait)
       if (!rendered.startsWith('[新消息]') && wait > 0) {
         const pollKey = currentCookie ?? ''
@@ -359,6 +374,7 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
         })
         rendered = render(messages, state.names.size, cursor, reader, wait)
       }
+      noteDelivery(rendered)
       return text(rendered)
     })
     return mcp

@@ -2,21 +2,21 @@
  * Parser for the chat-bridge `get_messages` text wire format.
  *
  * The tool returns plain text: an optional `[新消息]` preamble, one header line
- * per message (`[id] [真人|AI] [已读|未读] sender [→ target] (timestamp): first
- * body line`), continuation body lines, and `[协作状态]`/`[阅读状态]`/`[建议]`/
- * `[轮询结果]` footer lines. Header ids drive the durable cursor, so a header
- * matching the id probe but failing full field parsing still advances the
- * cursor while its content is reported as unparsed. A body continuation line
- * that happens to imitate a header or footer splits the body; the server never
- * emits such lines itself.
+ * per message (`[id] [真人|AI] [已读|未读] [身份=…] [kind=… [task=…]] sender
+ * [→ target] [↩#reply] (timestamp): first body line`), continuation body lines,
+ * and `[协作状态]`/`[阅读状态]`/`[建议]`/`[轮询结果]` footer lines. Header ids
+ * drive the durable cursor, so a header matching the id probe but failing full
+ * field parsing still advances the cursor while its content is reported as
+ * unparsed. A body continuation line that happens to imitate a header or footer
+ * splits the body; the server never emits such lines itself.
  *
  * @module
  */
 
 import type { BridgeMessage, ParsedWire } from './types.ts'
 
-/** Full header grammar for one message. */
-const HEADER = /^\[(\d+)\] \[(?:真人|AI)\] (?:(?:已读|未读)\s+)?(.+?)(?: → (.+?))? \((\d{4}-\d{2}-\d{2}T[^)]*)\): (.*)$/
+/** Full header grammar for one message, including the server's optional identity, kind/task, and reply tokens. */
+const HEADER = /^\[(\d+)\] \[(?:真人|AI)\](?: (?:已读|未读))?(?: 身份=\S+)?(?: kind=\S+(?: task=\S+)?)? (.+?)(?: → (.+?))?(?: ↩#\d+)? \((\d{4}-\d{2}-\d{2}T[^)]*)\): (.*)$/
 
 /** Minimal header probe; a match that fails HEADER still counts for the cursor. */
 const HEADER_PROBE = /^\[(\d+)\] \[/
