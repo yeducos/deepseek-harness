@@ -437,7 +437,7 @@ export async function startFakeChatBridge(options: FakeChatBridgeOptions = {}): 
       if (sub === undefined) throw new Error(`unknown fixture sub-room: ${cookie}`)
       sub.closed = true
       if (notify) {
-        push('系统', `[小房间已结束] room_id=${sub.parentRoomId} 主房间「测试房间」；摘要已回写。请回到主房间继续。`, undefined, cookie)
+        push('系统', `[小房间已结束] 本房间「${sub.name}」已结束，摘要已回写。请回到主房间「测试房间」 room_id=${sub.parentRoomId}`, undefined, cookie)
       }
     },
     close: async () => {

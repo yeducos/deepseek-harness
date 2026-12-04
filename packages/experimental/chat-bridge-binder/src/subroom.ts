@@ -17,8 +17,8 @@ export const SYSTEM_SENDER = '系统'
 /** Migration notice addressed to the pulled member in its main room. */
 const MIGRATION = /^\[小房间迁移\] room_id=(\S+)/
 
-/** Close notice inside the sub-room, naming the main room to return to. */
-const CLOSE = /^\[小房间已结束\] room_id=(\S+)/
+/** Close notice inside the sub-room; the trailing room_id names the main room to return to. */
+const CLOSE = /^\[小房间已结束\].* room_id=(\S+)/
 
 /** One rebind instruction parsed from a system notice. */
 export type SubRoomNotice =

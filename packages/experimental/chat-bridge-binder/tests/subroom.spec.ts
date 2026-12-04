@@ -84,11 +84,13 @@ it('detects only system notices with the frozen wording', () => {
     id: 1, sender, sentAt: '2026-01-01T00:00:01.000+00:00', body,
   })
   const migration = '[小房间迁移] room_id=abc123 房间「方案细化」；目的：细化；操作者：前端。你的唤醒已切换到该小房间。'
-  const close = '[小房间已结束] room_id=parent1 主房间「大厅」；摘要已回写。请回到主房间继续。'
+  const close = '[小房间已结束] 本房间「方案细化」已结束，摘要已回写。请回到主房间「大厅」 room_id=parent1'
+  const legacyClose = '[小房间已结束] room_id=parent1 主房间「大厅」；摘要已回写。请回到主房间继续。'
   expect(detectSubRoomNotice([message('系统', migration)], undefined)).toEqual({ kind: 'enter', roomId: 'abc123' })
   expect(detectSubRoomNotice([message('前端', migration)], undefined)).toBeUndefined()
   expect(detectSubRoomNotice([message('系统', migration)], 'parent1')).toBeUndefined()
   expect(detectSubRoomNotice([message('系统', close)], 'parent1')).toEqual({ kind: 'return', parentRoomId: 'parent1' })
+  expect(detectSubRoomNotice([message('系统', legacyClose)], 'parent1')).toEqual({ kind: 'return', parentRoomId: 'parent1' })
   expect(detectSubRoomNotice([message('系统', close)], 'other00')).toBeUndefined()
   expect(detectSubRoomNotice([message('系统', close)], undefined)).toBeUndefined()
   expect(detectSubRoomNotice([message('系统', '[小房间已结束] 方案细化（room_id=parent1）\n目的：细化\n摘要：完成')], 'parent1')).toBeUndefined()
@@ -259,7 +261,7 @@ it('ignores a close notice naming another parent room', async () => {
   const { fake, test } = await fixture()
   await bindMain(test)
   await migrate(fake, test)
-  fake.push('系统', '[小房间已结束] room_id=ffffffffffffffff 主房间「别的房间」；摘要已回写。请回到主房间继续。', undefined, SUB_COOKIE)
+  fake.push('系统', '[小房间已结束] 本房间「方案细化」已结束，摘要已回写。请回到主房间「别的房间」 room_id=ffffffffffffffff', undefined, SUB_COOKIE)
   await vi.waitFor(() => { expect(test.agent!.followup).toHaveBeenCalledTimes(2) })
   await tick(150)
   expect(table(test).get(BindingId('original'))?.cookie).toBe(SUB_COOKIE)
